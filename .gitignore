@@ -12,6 +12,11 @@ results/
 Dataset Raw/
 Dataset Raw*.zip
 Análisis de movimiento.xlsx
+_Sistema análisis de movimiento.xlsx
+Videos Analisis Rom/
+Videos Analisis Rom*.zip
+Videos Movimientos Basicos/
+Videos Movimientos Basicos*.zip
 
 .github/agents/
 docs/agent-state.md

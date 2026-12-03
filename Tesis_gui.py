@@ -6,11 +6,20 @@ import os
 import sys
 from pathlib import Path
 
+import cv2
 import numpy as np
 from numpy.typing import NDArray
 from PySide6.QtCharts import QChart, QChartView, QLineSeries, QValueAxis
-from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
-from PySide6.QtGui import QCloseEvent, QColor, QImage, QPainter, QPixmap, QResizeEvent
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QImage,
+    QPainter,
+    QPixmap,
+    QResizeEvent,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -84,10 +93,14 @@ class MainWindow(QMainWindow):
         self._thread: QThread | None = None
         self._worker: ProcessWorker | None = None
         self._current_pixmap: QPixmap | None = None
+        self._preview_source_size: tuple[int, int] | None = None
         self._compact_layout: bool | None = None
         self._selected_exercise = ""
         self._minimum_angle: float | None = None
         self._maximum_angle: float | None = None
+        self._initial_angle: float | None = None
+        self._minimum_angle_delta: float | None = None
+        self._maximum_angle_delta: float | None = None
         self.setWindowTitle("Analisis de pose humana")
         self.setMinimumSize(560, 520)
         self._build_interface()
@@ -179,10 +192,9 @@ class MainWindow(QMainWindow):
         self.preview_label = QLabel("Vista previa")
         self.preview_label.setObjectName("preview")
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.setMinimumSize(320, 180)
         self.preview_label.setSizePolicy(
-            QSizePolicy.Policy.Ignored,
-            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+            QSizePolicy.Policy.Fixed,
         )
 
         self.angle_series = QLineSeries()
@@ -192,7 +204,7 @@ class MainWindow(QMainWindow):
         angle_pen.setWidthF(2.5)
         self.angle_series.setPen(angle_pen)
         self.angle_series.setPointsVisible(True)
-        self.angle_series.setMarkerSize(6)
+        self.angle_series.setMarkerSize(3)
         self.angle_chart = QChart()
         self.angle_chart.addSeries(self.angle_series)
         self.angle_chart.setTitle("Angulo vs frame")
@@ -222,6 +234,48 @@ class MainWindow(QMainWindow):
             QSizePolicy.Policy.Expanding,
         )
         self.angle_chart_view.setVisible(False)
+
+        self.angle_delta_series = QLineSeries()
+        self.angle_delta_series.setName("Cambio angular")
+        angle_delta_pen = self.angle_delta_series.pen()
+        angle_delta_pen.setColor(QColor("#245c8a"))
+        angle_delta_pen.setWidthF(2.5)
+        self.angle_delta_series.setPen(angle_delta_pen)
+        self.angle_delta_series.setPointsVisible(True)
+        self.angle_delta_series.setMarkerSize(3)
+        self.angle_delta_chart = QChart()
+        self.angle_delta_chart.addSeries(self.angle_delta_series)
+        self.angle_delta_chart.setTitle("Cambio angular desde el inicio")
+        self.angle_delta_chart.setBackgroundVisible(False)
+        self.angle_delta_chart.legend().hide()
+
+        self.angle_delta_frame_axis = QValueAxis()
+        self.angle_delta_frame_axis.setTitleText("Frame")
+        self.angle_delta_frame_axis.setLabelFormat("%d")
+        self.angle_delta_frame_axis.setRange(0, 1)
+        self.angle_delta_axis = QValueAxis()
+        self.angle_delta_axis.setTitleText("Diferencia (grados)")
+        self.angle_delta_axis.setLabelFormat("%+.1f")
+        self.angle_delta_axis.setTickCount(6)
+        self.angle_delta_axis.setRange(-10, 10)
+        self.angle_delta_chart.addAxis(
+            self.angle_delta_frame_axis, Qt.AlignmentFlag.AlignBottom
+        )
+        self.angle_delta_chart.addAxis(
+            self.angle_delta_axis, Qt.AlignmentFlag.AlignLeft
+        )
+        self.angle_delta_series.attachAxis(self.angle_delta_frame_axis)
+        self.angle_delta_series.attachAxis(self.angle_delta_axis)
+
+        self.angle_delta_chart_view = QChartView(self.angle_delta_chart)
+        self.angle_delta_chart_view.setObjectName("angleChart")
+        self.angle_delta_chart_view.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.angle_delta_chart_view.setMinimumSize(320, 360)
+        self.angle_delta_chart_view.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Expanding,
+        )
+        self.angle_delta_chart_view.setVisible(False)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 1)
@@ -253,8 +307,13 @@ class MainWindow(QMainWindow):
         self.content_layout.addSpacing(6)
         self.content_layout.addLayout(form)
         self.content_layout.addWidget(self.display_checkbox)
-        self.content_layout.addWidget(self.preview_label, 1)
+        self.content_layout.addWidget(
+            self.preview_label,
+            0,
+            Qt.AlignmentFlag.AlignHCenter,
+        )
         self.content_layout.addWidget(self.angle_chart_view, 1)
+        self.content_layout.addWidget(self.angle_delta_chart_view, 1)
         self.content_layout.addWidget(self.progress)
         self.content_layout.addWidget(self.status_label)
         self.content_layout.addLayout(self.actions_layout)
@@ -290,6 +349,7 @@ class MainWindow(QMainWindow):
         vertical_scrollbar = self.scroll_area.verticalScrollBar()
         vertical_scrollbar.rangeChanged.connect(self._scroll_range_changed)
         vertical_scrollbar.valueChanged.connect(self._scroll_value_changed)
+        self._set_preview_source_size(DEFAULT_VIDEO)
         self._update_responsive_layout()
 
     def _browse_button(
@@ -326,6 +386,7 @@ class MainWindow(QMainWindow):
         )
         if selected_path:
             self.input_edit.setText(selected_path)
+            self._set_preview_source_size(Path(selected_path))
 
     @Slot()
     def _select_output(self) -> None:
@@ -364,10 +425,11 @@ class MainWindow(QMainWindow):
                 self,
                 "Configuracion pendiente",
                 f"El ejercicio '{exercise_configuration.name}' no tiene valores "
-                "numericos completos en K, k_prev y k_post.",
+                "numericos completos en las columnas J, K y L.",
             )
             return
 
+        self._set_preview_source_size(input_path)
         self._set_processing_state(True)
         self._selected_exercise = exercise_configuration.name
         self.status_label.setText(
@@ -381,8 +443,18 @@ class MainWindow(QMainWindow):
         self.angle_axis.setRange(0, 180)
         self._minimum_angle = None
         self._maximum_angle = None
+        self.angle_delta_series.clear()
+        self.angle_delta_frame_axis.setRange(0, 1)
+        self.angle_delta_axis.setRange(-10, 10)
+        self._initial_angle = None
+        self._minimum_angle_delta = None
+        self._maximum_angle_delta = None
         self.angle_chart.setTitle(f"{self._selected_exercise}: angulo vs frame")
+        self.angle_delta_chart.setTitle(
+            f"{self._selected_exercise}: cambio angular desde el inicio"
+        )
         self.angle_chart_view.setVisible(False)
+        self.angle_delta_chart_view.setVisible(False)
 
         self._thread = QThread(self)
         self._worker = ProcessWorker(
@@ -462,6 +534,46 @@ class MainWindow(QMainWindow):
         )
         self.preview_label.setPixmap(scaled_pixmap)
 
+    def _set_preview_source_size(self, video_path: Path) -> None:
+        capture = cv2.VideoCapture(str(video_path))
+        if not capture.isOpened():
+            self._preview_source_size = None
+            self.preview_label.setFixedSize(320, 180)
+            return
+        try:
+            capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+            width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        finally:
+            capture.release()
+        if width <= 0 or height <= 0:
+            self._preview_source_size = None
+            self.preview_label.setFixedSize(320, 180)
+            return
+        self._preview_source_size = (width, height)
+        self._update_preview_geometry()
+
+    def _update_preview_geometry(self) -> None:
+        if self._preview_source_size is None or not hasattr(self, "scroll_area"):
+            return
+        source_width, source_height = self._preview_source_size
+        margins = self.content_layout.contentsMargins()
+        viewport_size = self.scroll_area.viewport().size()
+        available_width = max(
+            1,
+            viewport_size.width() - margins.left() - margins.right(),
+        )
+        available_height = max(1, viewport_size.height())
+        scale = min(
+            1.0,
+            available_width / source_width,
+            available_height / source_height,
+        )
+        target_width = max(1, round(source_width * scale))
+        target_height = max(1, round(source_height * scale))
+        self.preview_label.setFixedSize(target_width, target_height)
+        self._show_current_pixmap()
+
     @Slot(int, float)
     def _update_angle_chart(self, frame: int, angle: float) -> None:
         self.angle_series.append(frame, angle)
@@ -473,8 +585,28 @@ class MainWindow(QMainWindow):
             angle if self._maximum_angle is None else max(self._maximum_angle, angle)
         )
         self._update_angle_axis_range()
+        if self._initial_angle is None:
+            self._initial_angle = angle
+            self.angle_delta_chart.setTitle(
+                f"{self._selected_exercise}: cambio desde {angle:.1f} grados"
+            )
+        angle_delta = angle - self._initial_angle
+        self.angle_delta_series.append(frame, angle_delta)
+        self.angle_delta_frame_axis.setRange(0, max(1, frame))
+        self._minimum_angle_delta = (
+            angle_delta
+            if self._minimum_angle_delta is None
+            else min(self._minimum_angle_delta, angle_delta)
+        )
+        self._maximum_angle_delta = (
+            angle_delta
+            if self._maximum_angle_delta is None
+            else max(self._maximum_angle_delta, angle_delta)
+        )
+        self._update_angle_delta_axis_range()
         if not self.angle_chart_view.isVisible():
             self.angle_chart_view.setVisible(True)
+            self.angle_delta_chart_view.setVisible(True)
 
     def _update_angle_axis_range(self) -> None:
         if self._minimum_angle is None or self._maximum_angle is None:
@@ -495,10 +627,34 @@ class MainWindow(QMainWindow):
                 lower_bound = 180.0 - minimum_visible_span
         self.angle_axis.setRange(lower_bound, upper_bound)
 
+    def _update_angle_delta_axis_range(self) -> None:
+        if (
+            self._minimum_angle_delta is None
+            or self._maximum_angle_delta is None
+        ):
+            return
+
+        data_lower = min(0.0, self._minimum_angle_delta)
+        data_upper = max(0.0, self._maximum_angle_delta)
+        data_span = data_upper - data_lower
+        if data_span < 20.0:
+            center = (data_lower + data_upper) / 2
+            lower_bound = center - 10.0
+            upper_bound = center + 10.0
+        else:
+            padding = max(2.0, data_span * 0.1)
+            lower_bound = data_lower - padding
+            upper_bound = data_upper + padding
+        self.angle_delta_axis.setRange(lower_bound, upper_bound)
+
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
         self._update_responsive_layout()
-        self._show_current_pixmap()
+        QTimer.singleShot(0, self._update_preview_geometry)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        QTimer.singleShot(0, self._update_preview_geometry)
 
     def _update_responsive_layout(self) -> None:
         if not hasattr(self, "content_layout"):

@@ -20,9 +20,14 @@ from openpyxl import Workbook
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-DEFAULT_VIDEO = PROJECT_ROOT / "mov.mp4"
+DEFAULT_VIDEO = (
+    PROJECT_ROOT
+    / "Videos Analisis Rom"
+    / "Videos Analisis Rom"
+    / "Hombro flexion  R_.MOV"
+)
 DEFAULT_RESULTS_DIR = PROJECT_ROOT / "results"
-DEFAULT_EXERCISE = "Flexion HOMBRO Derecho"
+DEFAULT_EXERCISE = "Hombro flexion  R"
 LANDMARK_NAMES = [landmark.name.lower() for landmark in pose_module.PoseLandmark]
 
 
@@ -58,6 +63,180 @@ class Body:
         return math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
 
 
+def draw_angle_indicator(
+    frame: NDArray[np.uint8],
+    body: Body,
+    landmarks: tuple[int, int, int],
+    angle: float,
+    angle_delta: float,
+) -> None:
+    previous, vertex, following = landmarks
+    height, width = frame.shape[:2]
+
+    def to_pixel(point: Point) -> tuple[int, int]:
+        return (
+            int(round(point.x * (width - 1))),
+            int(round(point.y * (height - 1))),
+        )
+
+    first_pixel = to_pixel(body.points[previous])
+    vertex_pixel = to_pixel(body.points[vertex])
+    third_pixel = to_pixel(body.points[following])
+    first_direction = math.atan2(
+        first_pixel[1] - vertex_pixel[1],
+        first_pixel[0] - vertex_pixel[0],
+    )
+    third_direction = math.atan2(
+        third_pixel[1] - vertex_pixel[1],
+        third_pixel[0] - vertex_pixel[0],
+    )
+    sweep = (third_direction - first_direction + math.pi) % (2 * math.pi) - math.pi
+    radius = max(24, min(48, int(min(width, height) * 0.055)))
+
+    def radial_point(direction: float, distance: int) -> tuple[int, int]:
+        return (
+            int(round(vertex_pixel[0] + math.cos(direction) * distance)),
+            int(round(vertex_pixel[1] + math.sin(direction) * distance)),
+        )
+
+    indicator_color = (0, 215, 255)
+    cv2.line(
+        frame,
+        vertex_pixel,
+        first_pixel,
+        indicator_color,
+        3,
+        cv2.LINE_AA,
+    )
+    cv2.line(
+        frame,
+        vertex_pixel,
+        third_pixel,
+        indicator_color,
+        3,
+        cv2.LINE_AA,
+    )
+    arc_points = np.array(
+        [
+            radial_point(first_direction + sweep * step / 24, radius)
+            for step in range(25)
+        ],
+        dtype=np.int32,
+    )
+    cv2.polylines(frame, [arc_points], False, indicator_color, 3, cv2.LINE_AA)
+    cv2.circle(frame, vertex_pixel, 5, indicator_color, -1, cv2.LINE_AA)
+
+    middle_direction = first_direction + sweep / 2
+    text_anchor = radial_point(middle_direction, radius + 24)
+    label = f"{angle:.1f} deg"
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 0.55
+    thickness = 2
+    (text_width, text_height), baseline = cv2.getTextSize(
+        label, font, font_scale, thickness
+    )
+    text_x = min(max(4, text_anchor[0] - text_width // 2), width - text_width - 4)
+    text_y = min(max(text_height + 4, text_anchor[1]), height - baseline - 4)
+    label_rectangle = (
+        text_x - 3,
+        text_y - text_height - 3,
+        text_x + text_width + 3,
+        text_y + baseline + 3,
+    )
+    cv2.rectangle(
+        frame,
+        label_rectangle[:2],
+        label_rectangle[2:],
+        (20, 20, 20),
+        -1,
+    )
+    cv2.putText(
+        frame,
+        label,
+        (text_x, text_y),
+        font,
+        font_scale,
+        (255, 255, 255),
+        thickness,
+        cv2.LINE_AA,
+    )
+
+    delta_color = (0, 0, 255)
+    delta_radius = radius + 18
+    delta_sweep = math.copysign(math.radians(abs(angle_delta)), sweep)
+    delta_steps = max(2, int(abs(angle_delta) / 4) + 1)
+    delta_arc_points = np.array(
+        [
+            radial_point(
+                first_direction + delta_sweep * step / delta_steps,
+                delta_radius,
+            )
+            for step in range(delta_steps + 1)
+        ],
+        dtype=np.int32,
+    )
+    cv2.polylines(frame, [delta_arc_points], False, delta_color, 3, cv2.LINE_AA)
+    cv2.circle(frame, tuple(delta_arc_points[0]), 3, delta_color, -1, cv2.LINE_AA)
+    cv2.circle(frame, tuple(delta_arc_points[-1]), 3, delta_color, -1, cv2.LINE_AA)
+
+    delta_middle_direction = first_direction + delta_sweep / 2
+    delta_text_anchor = radial_point(delta_middle_direction, delta_radius + 38)
+    delta_label = f"Delta {angle_delta:+.1f} deg"
+    (delta_text_width, delta_text_height), delta_baseline = cv2.getTextSize(
+        delta_label, font, font_scale, thickness
+    )
+    delta_text_x = min(
+        max(4, delta_text_anchor[0] - delta_text_width // 2),
+        width - delta_text_width - 4,
+    )
+    delta_text_y = min(
+        max(delta_text_height + 4, delta_text_anchor[1]),
+        height - delta_baseline - 4,
+    )
+    delta_rectangle = (
+        delta_text_x - 3,
+        delta_text_y - delta_text_height - 3,
+        delta_text_x + delta_text_width + 3,
+        delta_text_y + delta_baseline + 3,
+    )
+    rectangles_overlap = not (
+        delta_rectangle[2] < label_rectangle[0]
+        or delta_rectangle[0] > label_rectangle[2]
+        or delta_rectangle[3] < label_rectangle[1]
+        or delta_rectangle[1] > label_rectangle[3]
+    )
+    if rectangles_overlap:
+        below_label = label_rectangle[3] + delta_text_height + 8
+        above_label = label_rectangle[1] - delta_baseline - 8
+        if below_label <= height - delta_baseline - 4:
+            delta_text_y = below_label
+        else:
+            delta_text_y = max(delta_text_height + 4, above_label)
+        delta_rectangle = (
+            delta_text_x - 3,
+            delta_text_y - delta_text_height - 3,
+            delta_text_x + delta_text_width + 3,
+            delta_text_y + delta_baseline + 3,
+        )
+    cv2.rectangle(
+        frame,
+        delta_rectangle[:2],
+        delta_rectangle[2:],
+        (20, 20, 20),
+        -1,
+    )
+    cv2.putText(
+        frame,
+        delta_label,
+        (delta_text_x, delta_text_y),
+        font,
+        font_scale,
+        delta_color,
+        thickness,
+        cv2.LINE_AA,
+    )
+
+
 @dataclass(frozen=True)
 class ExerciseConfig:
     name: str
@@ -74,75 +253,141 @@ class ExerciseConfig:
 
 
 EXERCISE_CONFIGS: tuple[ExerciseConfig, ...] = (
-    ExerciseConfig("Flexion  CUELLO", 40),
-    ExerciseConfig("Extension  CUELLO", 40),
-    ExerciseConfig("Lateralizacion Derecha CUELLO", 40),
-    ExerciseConfig("Lateralizacion Izquierda CUELLO", 40),
-    ExerciseConfig("Rotacion Derecha  CUELLO", 90),
-    ExerciseConfig("Rotacion Izquierda CUELLO", 90),
-    ExerciseConfig("Flexion HOMBRO Derecho", 175, vertex=12, previous=11, following=14),
-    ExerciseConfig("Extension  HOMBRO Derecho", 50),
-    ExerciseConfig("Rot. Int. HOMBRO Derecho", 80, vertex=14, previous=12, following=16),
-    ExerciseConfig("Rot. Ext. HOMBRO Derecho", 55, vertex=14, previous=12, following=16),
-    ExerciseConfig("Flexion HOMBRO Izquierdo", 175, vertex=11, previous=12, following=13),
-    ExerciseConfig("Extension  HOMBRO Izquierdo", 50),
-    ExerciseConfig("Rot. Int.  HOMBRO Izquierdo", 80, vertex=13, previous=11, following=15),
-    ExerciseConfig("Rot. Ext. HOMBRO Izquierdo", 55, vertex=13, previous=11, following=15),
-    ExerciseConfig("Flexion   TRONCO Derecho", 80, vertex=24, previous=26, following=12),
-    ExerciseConfig("Flexion   TRONCO izquerdo", 80, vertex=23, previous=25, following=11),
-    ExerciseConfig("Extension  TRONCO", 30),
-    ExerciseConfig("Lateralizacion Derecha TRONCO", 35),
-    ExerciseConfig("Rotacion Derecha  TRONCO", 35),
-    ExerciseConfig("LateralizacionIzquierda TRONCO", 35),
-    ExerciseConfig("Rotacion Izquierda  TRONCO", 35),
-    ExerciseConfig("ABD CADERA Derecha", 50),
-    ExerciseConfig("ADD CADERA Derecha", 25),
-    ExerciseConfig("Flexion CADERA Derecha", 130),
-    ExerciseConfig("Extension  CADERA Derecha", 30),
-    ExerciseConfig("Rot. Int.CADERA Derecha", 50),
-    ExerciseConfig("Rot. Ext. Cadera Derecha", 45),
-    ExerciseConfig("ABD Cadera Izquierda", 50),
-    ExerciseConfig("ADD Cadera Izquierda", 25),
-    ExerciseConfig("Flexion Cadera Izquierda", 130),
-    ExerciseConfig("Extension  Cadera Izquierda", 30),
-    ExerciseConfig("Rot. Int. Cadera Izquierda", 50),
-    ExerciseConfig("Rot. Ext. Cadera Izquierda", 45),
-    ExerciseConfig("Flexion Rodilla Derecha", 145),
-    ExerciseConfig("Extension  Rodilla Derecha", 10),
-    ExerciseConfig("Tencion QUAD  Derecha", 80),
-    ExerciseConfig("PSOAS Derecha", 5),
-    ExerciseConfig("Flexion Rodilla Izquierda", 145),
-    ExerciseConfig("Extension  Rodilla Izquierda", 10),
-    ExerciseConfig("Tencion QUAD  Izquierda", 80),
-    ExerciseConfig("PSOAS Izquierda", 5),
-    ExerciseConfig("Dorsiflexion TOBILLO Derecha", 50, vertex=26, previous=28, following=24),
-    ExerciseConfig("Extension  Tobillo Derecha", 30),
-    ExerciseConfig("Dorsiflexion TOBILLO Izquierda", 50, vertex=25, previous=27, following=23),
-    ExerciseConfig("Extension  Tobillo Izquierda", 30),
-    ExerciseConfig("Flexion  Hallux Derecha", 45),
-    ExerciseConfig("Extension  Hallux Derecha", 70),
-    ExerciseConfig("FlexionHallux Izquierda", 45),
-    ExerciseConfig("Extension  Hallux Izquierda", 70),
-    ExerciseConfig("Test biering score H", 195),
-    ExerciseConfig("Plancha lat Der H", 97),
-    ExerciseConfig("Plancha lat Izq H", 97),
-    ExerciseConfig("Flexion de tronco H", 149),
-    ExerciseConfig("Test biering score M", 189),
-    ExerciseConfig("Plancha lat Der M", 77),
-    ExerciseConfig("Plancha lat Izq M", 77),
-    ExerciseConfig("Flexion de tronco M", 144),
+    ExerciseConfig("Hombro disosicion scap", None),
+    ExerciseConfig("Hombro flexion  R", 50, vertex=12, previous=24, following=14),
+    ExerciseConfig(
+        "Rot. Int. HOMBRO Derecho", 80, vertex=12, previous=24, following=16
+    ),
+    ExerciseConfig(
+        "Rot. Ext. HOMBRO Derecho", 55, vertex=12, previous=24, following=16
+    ),
+    ExerciseConfig("Hombro flexion  L", 50, vertex=11, previous=23, following=15),
+    ExerciseConfig(
+        "Rot. Int.  HOMBRO Izquierdo", 80, vertex=11, previous=23, following=15
+    ),
+    ExerciseConfig(
+        "Rot. Ext. HOMBRO Izquierdo", 55, vertex=11, previous=23, following=15
+    ),
+    ExerciseConfig("Flexion   TRONCO fron", None),
+    ExerciseConfig(
+        "Flexion   TRONCO lat derecho",
+        None,
+        vertex=24,
+        previous=26,
+        following=12,
+    ),
+    ExerciseConfig(
+        "Flexion   TRONCO lat izquierdo",
+        None,
+        vertex=23,
+        previous=25,
+        following=11,
+    ),
+    ExerciseConfig(
+        "Extension  TRONCO derecho",
+        None,
+        vertex=24,
+        previous=26,
+        following=12,
+    ),
+    ExerciseConfig(
+        "Extension  TRONCO izquierdo",
+        None,
+        vertex=23,
+        previous=25,
+        following=11,
+    ),
+    ExerciseConfig(
+        "Lateralizacion Derecha TRONCO",
+        None,
+        vertex=24,
+        previous=26,
+        following=12,
+    ),
+    ExerciseConfig("Rotacion Derecha  TRONCO", None),
+    ExerciseConfig(
+        "LateralizacionIzquierda TRONCO",
+        None,
+        vertex=23,
+        previous=25,
+        following=11,
+    ),
+    ExerciseConfig("Rotacion Izquierda  TRONCO", None),
+    ExerciseConfig(
+        "Flexion CADERA Derecha", 130, vertex=24, previous=12, following=28
+    ),
+    ExerciseConfig(
+        "Extension  CADERA Derecha", 30, vertex=24, previous=12, following=28
+    ),
+    ExerciseConfig(
+        "Rot. Int.CADERA Derecha", 50, vertex=24, previous=12, following=32
+    ),
+    ExerciseConfig(
+        "Rot. Ext. Cadera Derecha", 45, vertex=24, previous=12, following=32
+    ),
+    ExerciseConfig(
+        "Flexion Cadera Izquierda", 130, vertex=23, previous=11, following=27
+    ),
+    ExerciseConfig(
+        "Extension  Cadera Izquierda", 30, vertex=23, previous=11, following=27
+    ),
+    ExerciseConfig(
+        "Rot. Int. Cadera Izquierda", 50, vertex=23, previous=11, following=31
+    ),
+    ExerciseConfig(
+        "Rot. Ext. Cadera Izquierda", 45, vertex=23, previous=11, following=31
+    ),
+    ExerciseConfig(
+        "Flexion Rodilla Derecha", None, vertex=26, previous=28, following=24
+    ),
+    ExerciseConfig(
+        "Tencion QUAD  Derecha", None, vertex=26, previous=24, following=28
+    ),
+    ExerciseConfig(
+        "Flexion Rodilla Izquierda", None, vertex=25, previous=23, following=27
+    ),
+    ExerciseConfig(
+        "Tencion QUAD  Izquierda", None, vertex=25, previous=23, following=27
+    ),
+    ExerciseConfig(
+        "Dorsiflexion TOBILLO Derecha", 50, vertex=30, previous=32, following=26
+    ),
+    ExerciseConfig(
+        "Extension  Tobillo Derecha", 30, vertex=30, previous=32, following=26
+    ),
+    ExerciseConfig(
+        "Dorsiflexion TOBILLO Izquierda", 50, vertex=29, previous=31, following=25
+    ),
+    ExerciseConfig(
+        "Extension  Tobillo Izquierda", 30, vertex=29, previous=31, following=25
+    ),
+    ExerciseConfig("Test biering score H", None),
+    ExerciseConfig("Plancha lat Der H", None),
+    ExerciseConfig("Plancha lat Izq H", None),
+    ExerciseConfig(
+        "Flexion de tronco H", None, vertex=24, previous=26, following=12
+    ),
+    ExerciseConfig("Test biering score M", None),
+    ExerciseConfig("Plancha lat Der M", None),
+    ExerciseConfig("Plancha lat Izq M", None),
+    ExerciseConfig(
+        "Flexion de tronco M", None, vertex=24, previous=26, following=12
+    ),
+    ExerciseConfig("Squat", None),
+    ExerciseConfig("Desplante", None),
+    ExerciseConfig("Press pecho", None),
+    ExerciseConfig("Marcha", None),
 )
 
 EXERCISE_OPTION_COLORS: tuple[str, ...] = (
-    ("#E6B8AF",) * 6
-    + ("#F4CCCC",) * 8
-    + ("#FCE5CD",) * 7
-    + ("#FFF2CC",) * 12
-    + ("#D9EAD3",) * 8
+    ("#F4CCCC",) * 7
+    + ("#FCE5CD",) * 9
+    + ("#FFF2CC",) * 8
+    + ("#D9EAD3",) * 4
     + ("#D0E0E3",) * 4
-    + ("#C9DAF8",) * 4
     + ("#9FC5E8",) * 4
     + ("#EAD1DC",) * 4
+    + ("#D9EAD3",) * 4
 )
 
 
@@ -175,8 +420,8 @@ def export_exercise_angles(
     landmarks = configuration.angle_landmarks
     if landmarks is None:
         raise ValueError(
-            f"El ejercicio '{configuration.name}' no tiene K, k_prev y k_post "
-            "numericos completos en el archivo de analisis"
+            f"El ejercicio '{configuration.name}' no tiene tres landmarks "
+            "numericos completos en la configuracion embebida"
         )
 
     previous, vertex, following = landmarks
@@ -213,7 +458,7 @@ def process_video(
     if exercise_configuration.angle_landmarks is None:
         raise ValueError(
             f"El ejercicio '{exercise_configuration.name}' todavia no tiene una "
-            "configuracion angular completa (K, k_prev, k_post)"
+            "configuracion angular completa en las columnas J, K y L"
         )
     angle_landmarks = exercise_configuration.angle_landmarks
 
@@ -227,6 +472,7 @@ def process_video(
     if not capture.isOpened():
         raise RuntimeError(f"No se pudo abrir el video: {input_path}")
 
+    capture.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
     width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
     frames_per_second = capture.get(cv2.CAP_PROP_FPS) or 30.0
@@ -248,6 +494,7 @@ def process_video(
     line_style = drawing_utils.DrawingSpec(color=(0, 255, 0), thickness=2)
     bodies: list[Body] = []
     frame_number = 0
+    initial_angle: float | None = None
 
     try:
         with csv_path.open("w", newline="", encoding="utf-8") as csv_file:
@@ -271,12 +518,15 @@ def process_video(
                             [Point(landmark.x, landmark.y) for landmark in landmarks],
                         )
                         bodies.append(body)
-                        if measurement_callback is not None:
-                            try:
-                                angle = body.get_angle(*angle_landmarks)
-                            except ValueError:
-                                pass
-                            else:
+                        try:
+                            angle = body.get_angle(*angle_landmarks)
+                        except ValueError:
+                            angle = None
+                        if angle is not None:
+                            if initial_angle is None:
+                                initial_angle = angle
+                            angle_delta = angle - initial_angle
+                            if measurement_callback is not None:
                                 measurement_callback(frame_number, angle)
                         csv_writer.writerow(
                             [frame_number, "x", *(landmark.x for landmark in landmarks)]
@@ -291,6 +541,14 @@ def process_video(
                             point_style,
                             line_style,
                         )
+                        if angle is not None:
+                            draw_angle_indicator(
+                                annotated_frame,
+                                body,
+                                angle_landmarks,
+                                angle,
+                                angle_delta,
+                            )
 
                     writer.write(annotated_frame)
                     if frame_callback is not None:

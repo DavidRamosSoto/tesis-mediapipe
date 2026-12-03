@@ -1,0 +1,371 @@
+\chapter{Metodolog\'ia}
+\label{chap:metodologia}
+
+\section{Enfoque y dise\~no metodol\'ogico}
+\label{sec:enfoque_metodologico}
+
+El presente trabajo se desarroll\'o mediante un enfoque cuantitativo y aplicado,
+orientado a la construcci\'on de una herramienta de visi\'on por computadora para
+el an\'alisis de movimiento humano a partir de video. El resultado principal del
+proceso es una aplicaci\'on de escritorio capaz de detectar puntos anat\'omicos
+de referencia, calcular un \'angulo configurado para el movimiento seleccionado
+y generar evidencias num\'ericas y visuales del procesamiento.
+
+El dise\~no metodol\'ogico corresponde a un desarrollo tecnol\'ogico de tipo
+incremental. Cada incremento incorpor\'o una funci\'on verificable: procesamiento
+local de video, detecci\'on de pose, exportaci\'on de coordenadas, configuraci\'on
+del movimiento, c\'alculo angular, interfaz gr\'afica, visualizaci\'on del video y
+representaci\'on del \'angulo en funci\'on del cuadro. Este esquema permiti\'o
+probar cada componente antes de integrarlo en el flujo completo.
+
+La metodolog\'ia se dividi\'o en cinco etapas:
+
+\begin{enumerate}[label=\arabic*.]
+    \item definici\'on del cat\'alogo de movimientos y de sus puntos de
+    medici\'on;
+    \item adquisici\'on y preparaci\'on del video;
+    \item detecci\'on de la pose y extracci\'on de coordenadas;
+    \item c\'alculo del \'angulo y generaci\'on de resultados;
+    \item verificaci\'on funcional de la aplicaci\'on y de su interfaz.
+\end{enumerate}
+
+\section{Materiales y entorno de desarrollo}
+\label{sec:materiales}
+
+La aplicaci\'on se implement\'o en Python y se ejecut\'o localmente en Windows.
+Se utiliz\'o un entorno virtual para aislar las dependencias y fijar versiones
+reproducibles. La Tabla~\ref{tab:software} resume los componentes principales.
+
+\begin{table}[htbp]
+    \centering
+    \caption{Componentes de software utilizados.}
+    \label{tab:software}
+    \begin{tabular}{lll}
+        \toprule
+        \textbf{Componente} & \textbf{Versi\'on} & \textbf{Funci\'on} \\
+        \midrule
+        Python & 3.11 recomendada & Ejecuci\'on de la aplicaci\'on \\
+        MediaPipe & 0.10.21 & Estimaci\'on de pose humana \\
+        NumPy & 1.26.4 & Operaciones num\'ericas \\
+        OpenCV & 4.11.0.86 & Lectura, conversi\'on y escritura de video \\
+        openpyxl & 3.1.5 & Exportaci\'on de mediciones a Excel \\
+        PySide6 & 6.11.2 & Interfaz gr\'afica y gr\'afica angular \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+El sistema se organiz\'o en dos m\'odulos principales. El archivo
+\texttt{Tesis.py} contiene el procesamiento de video, la configuraci\'on de los
+movimientos, el c\'alculo angular y la exportaci\'on de resultados. El archivo
+\texttt{Tesis\_gui.py} contiene la interfaz de escritorio, la ejecuci\'on en un
+hilo secundario, la vista previa y la gr\'afica de \'angulo contra cuadro. Esta
+separaci\'on evita duplicar la l\'ogica de an\'alisis y permite utilizar el mismo
+procesamiento desde la interfaz o desde la l\'inea de comandos.
+
+\section{Definici\'on del cat\'alogo de movimientos}
+\label{sec:catalogo}
+
+El archivo \texttt{\_Sistema an\'alisis de movimiento.xlsx} se utiliz\'o
+exclusivamente como referencia manual para definir el cat\'alogo. Se tomaron
+32 nombres de la columna \textit{Prueba} de la hoja
+\textit{sistema de rom} y 12 nombres de la columna \textit{movimiento} de la
+hoja \textit{sistema de mov. basico}. De esta forma, el selector de la
+aplicaci\'on contiene 44 opciones.
+
+Los nombres, colores y par\'ametros no se leen din\'amicamente desde el libro
+durante la ejecuci\'on. En su lugar, se almacenan como constantes dentro del
+c\'odigo fuente. Esta decisi\'on permite que el programa funcione sin depender
+de la presencia, ubicaci\'on o formato del archivo de referencia. Los colores
+del selector tambi\'en se conservaron en el c\'odigo para identificar visualmente
+los grupos de movimientos.
+
+Cada movimiento se representa mediante una estructura inmutable con los campos
+mostrados en la Tabla~\ref{tab:configuracion_movimiento}.
+
+\begin{table}[htbp]
+    \centering
+    \caption{Campos de configuraci\'on de un movimiento.}
+    \label{tab:configuracion_movimiento}
+    \begin{tabular}{lp{9.5cm}}
+        \toprule
+        \textbf{Campo} & \textbf{Descripci\'on} \\
+        \midrule
+        \texttt{name} & Nombre presentado al usuario en el selector. \\
+        \texttt{rom} & Valor objetivo de rango de movimiento, cuando aplica. \\
+        \texttt{previous} & Primer punto empleado para formar el \'angulo. \\
+        \texttt{vertex} & V\'ertice del \'angulo. \\
+        \texttt{following} & Segundo punto empleado para formar el \'angulo. \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+De las 32 pruebas de rango de movimiento, 28 cuentan con tres \'indices enteros
+inequ\'ivocos dentro del modelo de pose. Las filas 2, 9, 15 y 17 permanecen
+pendientes. Al considerar tambi\'en los movimientos b\'asicos, 30 de las 44
+opciones pueden procesarse mediante el c\'alculo angular actual. Las 14 opciones
+restantes se muestran en el selector, pero su procesamiento se
+bloquea con un mensaje expl\'icito. Esta restricci\'on evita generar resultados
+aparentemente v\'alidos a partir de pares, alternativas, valores decimales o
+configuraciones incompletas. Asimismo, los valores de tiempo de las pruebas de
+resistencia no se interpretaron como rangos angulares.
+
+\section{Protocolo de adquisici\'on del video}
+\label{sec:adquisicion}
+
+La entrada del sistema es un archivo de video compatible con OpenCV, por ejemplo
+MP4, AVI, MOV o MKV. Para reducir variaciones no relacionadas con el movimiento,
+el protocolo de grabaci\'on considera las siguientes condiciones:
+
+\begin{itemize}
+    \item colocar la c\'amara en una posici\'on fija;
+    \item mantener visible la regi\'on corporal involucrada durante toda la
+    ejecuci\'on;
+    \item utilizar iluminaci\'on uniforme y evitar contraluz;
+    \item emplear un fondo con contraste respecto de la persona;
+    \item evitar oclusiones causadas por objetos, ropa holgada u otras personas;
+    \item seleccionar una vista frontal o lateral congruente con el plano del
+    movimiento que se desea medir;
+    \item conservar, en lo posible, la misma distancia y altura de c\'amara entre
+    registros comparables.
+\end{itemize}
+
+La resoluci\'on, la velocidad de cuadros y las dimensiones originales se
+obtienen de los metadatos del video. Si la velocidad de cuadros no est\'a
+disponible, el programa utiliza \SI{30}{fps} como valor de respaldo para crear
+el video anotado.
+
+\section{Detecci\'on de pose y extracci\'on de coordenadas}
+\label{sec:deteccion_pose}
+
+Cada cuadro se lee mediante OpenCV en formato BGR y se convierte a RGB antes de
+enviarlo a MediaPipe Pose. El estimador se ejecuta en modo de video
+(\texttt{static\_image\_mode=False}), lo que permite aprovechar la continuidad
+temporal del registro.
+
+Cuando se detecta una pose, MediaPipe entrega 33 puntos de referencia corporales.
+Para el punto \(i\), las coordenadas normalizadas en el plano de la imagen se
+representan como
+
+\begin{equation}
+    \mathbf{p}_{i} =
+    \begin{bmatrix}
+        x_i \\
+        y_i
+    \end{bmatrix},
+    \qquad 0 \leq x_i,y_i \leq 1.
+    \label{eq:coordenada_normalizada}
+\end{equation}
+
+El programa conserva \(x_i\) y \(y_i\) para cada punto detectado. Por cada cuadro
+con pose se escriben dos filas en un archivo CSV: una para todas las coordenadas
+\(x\) y otra para todas las coordenadas \(y\). Si un cuadro no contiene una pose
+detectable, el cuadro se conserva en el video anotado, pero no produce filas de
+coordenadas ni una medici\'on angular.
+
+Sobre una copia del cuadro original se dibujan los 33 puntos y las conexiones
+definidas por MediaPipe. El resultado se agrega a un video MP4 con las mismas
+dimensiones y velocidad de cuadros que la entrada.
+
+\section{C\'alculo del \'angulo}
+\label{sec:calculo_angular}
+
+Para una prueba configurada se seleccionan tres puntos:
+\(\mathbf{p}_1\), \(\mathbf{p}_v\) y \(\mathbf{p}_3\), donde
+\(\mathbf{p}_v\) es el v\'ertice. A partir de ellos se construyen los vectores
+
+\begin{equation}
+    \mathbf{u} = \mathbf{p}_1-\mathbf{p}_v,
+    \qquad
+    \mathbf{v} = \mathbf{p}_3-\mathbf{p}_v.
+    \label{eq:vectores_angulo}
+\end{equation}
+
+El \'angulo bidimensional del cuadro se calcula mediante el producto punto:
+
+\begin{equation}
+    \theta =
+    \arccos\left(
+        \frac{\mathbf{u}\cdot\mathbf{v}}
+        {\lVert\mathbf{u}\rVert\,\lVert\mathbf{v}\rVert}
+    \right)
+    \frac{180}{\pi}.
+    \label{eq:angulo}
+\end{equation}
+
+Antes de evaluar la funci\'on \(\arccos\), el cociente se limita al intervalo
+\([-1,1]\) para evitar errores de dominio ocasionados por redondeo num\'erico.
+Los \'indices fuera del intervalo de landmarks y los vectores de longitud cero
+se consideran errores de medici\'on y no producen un valor angular.
+
+El uso de coordenadas normalizadas hace que la ecuaci\'on sea independiente del
+tama\~no en pixeles de la imagen. Sin embargo, la medici\'on sigue siendo
+bidimensional: los movimientos fuera del plano de la c\'amara pueden provocar
+acortamiento aparente y modificar el \'angulo estimado.
+
+\section{Flujo de procesamiento}
+\label{sec:flujo}
+
+El procedimiento ejecutado para cada video es el siguiente:
+
+\begin{enumerate}[label=\arabic*.]
+    \item validar que existan el video, la carpeta de salida y una configuraci\'on
+    angular completa;
+    \item abrir el video y obtener dimensiones y velocidad de cuadros;
+    \item crear el CSV, el escritor de video MP4 y el archivo de mediciones;
+    \item leer un cuadro y convertirlo de BGR a RGB;
+    \item estimar la pose con MediaPipe;
+    \item almacenar las coordenadas normalizadas cuando exista detecci\'on;
+    \item calcular el \'angulo correspondiente al movimiento seleccionado;
+    \item dibujar los landmarks y escribir el cuadro anotado;
+    \item actualizar la vista previa y la gr\'afica de la interfaz;
+    \item repetir los pasos 4 a 9 hasta terminar el video;
+    \item cerrar los recursos y exportar las mediciones a Excel.
+\end{enumerate}
+
+Los nombres de salida contienen la fecha y hora de ejecuci\'on para evitar
+sobrescribir resultados anteriores.
+
+\section{Interfaz gr\'afica}
+\label{sec:interfaz}
+
+La interfaz se desarroll\'o con PySide6. Permite seleccionar el movimiento, el
+video y la carpeta de resultados. El procesamiento se ejecuta en un
+\texttt{QThread}, de modo que la ventana contin\'ua respondiendo mientras se
+analizan los cuadros. El hilo de trabajo comunica a la interfaz los cuadros
+anotados, las mediciones, la finalizaci\'on y los errores mediante se\~nales.
+
+La vista previa conserva la relaci\'on de aspecto del video. Debajo de ella se
+muestra una gr\'afica de \(\theta\) contra n\'umero de cuadro. El eje horizontal
+crece conforme avanza el procesamiento. El eje angular se ajusta a los valores
+observados y mantiene una ventana m\'inima de \SI{20}{\degree} dentro del
+intervalo de \SIrange{0}{180}{\degree}, con el prop\'osito de hacer visibles
+variaciones peque\~nas sin salir del dominio del \'angulo calculado.
+
+La distribuci\'on es responsiva. En ventanas estrechas los botones se apilan,
+los m\'argenes se reducen y se habilita desplazamiento cuando existen controles
+fuera del \'area visible. Esta estrategia evita la superposici\'on del video, la
+gr\'afica, la barra de progreso y las acciones.
+
+\section{Resultados generados}
+\label{sec:salidas}
+
+Cada ejecuci\'on completa produce los archivos descritos en la
+Tabla~\ref{tab:salidas}.
+
+\begin{table}[htbp]
+    \centering
+    \caption{Archivos generados por el sistema.}
+    \label{tab:salidas}
+    \begin{tabular}{lp{10cm}}
+        \toprule
+        \textbf{Formato} & \textbf{Contenido} \\
+        \midrule
+        CSV & N\'umero de cuadro, tipo de coordenada y valores normalizados de
+        los 33 landmarks. \\
+        MP4 & Video original con puntos y conexiones de pose superpuestos. \\
+        XLSX & N\'umero de cuadro, movimiento, \'angulo medido y ROM objetivo
+        cuando se encuentra definido. \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+La hoja del archivo XLSX se denomina \textit{Movement Angles}. Solo se agregan
+filas para cuadros con una pose detectada y un \'angulo calculable.
+
+\section{Estrategia de verificaci\'on}
+\label{sec:verificacion}
+
+La verificaci\'on se realiz\'o en tres niveles:
+
+\subsection{Pruebas estructurales}
+
+Se comprob\'o que el cat\'alogo embebido coincidiera con la referencia manual en
+nombres, orden y colores. El resultado esperado fue de 44 opciones, siete
+colores de agrupaci\'on y 30 configuraciones con tres landmarks enteros
+inequ\'ivocos. Tambi\'en se verific\'o que el c\'odigo de ejecuci\'on no leyera
+ninguno de los libros de referencia.
+
+\subsection{Pruebas de integraci\'on}
+
+Se proces\'o un segmento de seis cuadros con la configuraci\'on
+\textit{Hombro flexion R}. Los criterios de aceptaci\'on fueron:
+
+\begin{itemize}
+    \item apertura correcta del video;
+    \item detecci\'on de pose en los seis cuadros;
+    \item generaci\'on de un CSV no vac\'io;
+    \item generaci\'on de un MP4 anotado con seis cuadros;
+    \item generaci\'on de un XLSX con seis mediciones angulares;
+    \item coincidencia del nombre del movimiento seleccionado en la exportaci\'on.
+\end{itemize}
+
+La prueba satisfizo los seis criterios. Las salidas temporales se eliminaron al
+finalizar para no mezclarlas con los resultados experimentales.
+
+\subsection{Pruebas de interfaz}
+
+La ventana se evalu\'o con dimensiones de \(560\times520\),
+\(1000\times800\) y \(1400\times1000\) pixeles. En los tres casos se verific\'o
+la separaci\'on vertical entre la vista de video, la gr\'afica y la barra de
+progreso. Cuando el contenido excedi\'o el espacio disponible, la interfaz
+habilit\'o el desplazamiento en lugar de superponer componentes.
+
+\section{Tratamiento y an\'alisis de datos}
+\label{sec:tratamiento_datos}
+
+Para cada repetici\'on, la serie angular queda definida por
+\(\{(f_j,\theta_j)\}_{j=1}^{n}\), donde \(f_j\) es el n\'umero de cuadro con
+detecci\'on y \(\theta_j\) es el \'angulo correspondiente. A partir de esta serie
+pueden calcularse, fuera o dentro de una etapa posterior del sistema, los
+siguientes indicadores:
+
+\begin{align}
+    \theta_{\min} &= \min_j(\theta_j), \\
+    \theta_{\max} &= \max_j(\theta_j), \\
+    \Delta\theta &= \theta_{\max}-\theta_{\min}, \\
+    \bar{\theta} &= \frac{1}{n}\sum_{j=1}^{n}\theta_j.
+\end{align}
+
+La serie cuadro a cuadro se conserva sin suavizado en la versi\'on actual. Esto
+permite auditar los valores originales y deja la selecci\'on de un filtro para
+una etapa posterior, en la que deber\'an documentarse sus par\'ametros y su efecto
+sobre la amplitud y el tiempo del movimiento.
+
+\section{Consideraciones \'eticas y manejo de datos}
+\label{sec:etica}
+
+Los videos corporales pueden constituir datos personales identificables. Por
+ello, la adquisici\'on debe realizarse con consentimiento informado y con una
+finalidad claramente comunicada. Los archivos deben almacenarse en ubicaciones
+de acceso restringido y conservarse solo durante el periodo necesario para el
+estudio.
+
+El procesamiento local reduce la transferencia de informaci\'on a servicios
+externos. Los directorios de videos sin procesar y de resultados se excluyen del
+control de versiones. Antes de compartir ejemplos, se debe obtener autorizaci\'on
+o aplicar mecanismos de anonimizaci\'on adecuados al protocolo institucional.
+
+\section{Alcances y limitaciones metodol\'ogicas}
+\label{sec:limitaciones}
+
+La aplicaci\'on proporciona una estimaci\'on angular basada en una proyecci\'on
+bidimensional y no sustituye una valoraci\'on cl\'inica. Sus principales
+limitaciones son:
+
+\begin{itemize}
+    \item sensibilidad a oclusiones, iluminaci\'on, vestimenta y encuadre;
+    \item error de perspectiva cuando el movimiento no ocurre paralelo al plano
+    de la imagen;
+    \item ausencia de calibraci\'on espacial y de reconstrucci\'on tridimensional;
+    \item falta de suavizado temporal en la serie angular;
+    \item disponibilidad de configuraci\'on angular completa para 30 de las 44
+    opciones;
+    \item falta de una validaci\'on biomec\'anica contra un instrumento de
+    referencia, como un goni\'ometro o un sistema de captura de movimiento.
+\end{itemize}
+
+En consecuencia, las pruebas descritas demuestran la consistencia funcional del
+software, pero no establecen por s\'i solas su exactitud cl\'inica. Una fase de
+validaci\'on posterior deber\'a comparar mediciones sincronizadas contra un
+instrumento de referencia y reportar error absoluto medio, ra\'iz del error
+cuadr\'atico medio, sesgo y concordancia entre m\'etodos.
