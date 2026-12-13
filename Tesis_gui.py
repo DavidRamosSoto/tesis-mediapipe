@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import csv
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 from PySide6.QtCharts import QChart, QChartView, QLineSeries, QValueAxis
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QPointF, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
@@ -45,9 +47,86 @@ from Tesis import (
     DEFAULT_VIDEO,
     EXERCISE_CONFIGS,
     EXERCISE_OPTION_COLORS,
+    INITIAL_ANGLE_FRAMES,
     ExerciseConfig,
+    RomReference,
+    angle_change,
+    initial_reference_angle,
     process_video,
+    get_exercise_config,
 )
+from exercise_report import ExerciseResult, export_exercise_report
+
+
+ROM_RED = "#AA3439"
+ROM_YELLOW = "#9A6800"
+ROM_GREEN = "#1C8036"
+VIDEO_FILE_FILTER = "Videos (*.mp4 *.avi *.mov *.mkv);;Todos los archivos (*)"
+
+
+def add_rom_lines(
+    chart: QChart, frame_axis: QValueAxis, angle_axis: QValueAxis
+) -> list[QLineSeries]:
+    lines = []
+    for index, color in enumerate(
+        (ROM_RED, ROM_YELLOW, ROM_GREEN, ROM_GREEN, ROM_YELLOW, ROM_RED)
+    ):
+        line = QLineSeries()
+        pen = line.pen()
+        pen.setColor(QColor(color))
+        if index in (2, 3):
+            pen.setWidthF(2.5)
+        else:
+            pen.setWidthF(1.5)
+            pen.setStyle(Qt.PenStyle.DashLine)
+        line.setPen(pen)
+        chart.addSeries(line)
+        line.attachAxis(frame_axis)
+        line.attachAxis(angle_axis)
+        lines.append(line)
+    return lines
+
+
+def update_rom_lines(
+    lines: list[QLineSeries], reference: RomReference, last_frame: int, offset: float
+) -> None:
+    for index, (line, angle) in enumerate(zip(lines, reference, strict=True)):
+        level = angle - offset
+        if line.count() == 0:
+            line.append(0, level)
+            line.append(last_frame, level)
+            line.setVisible(index != 3 or reference.target_min != reference.target_max)
+        else:
+            line.replace(0, 0, level)
+            line.replace(1, last_frame, level)
+
+
+def rom_reference_text(reference: RomReference, offset: float) -> str:
+    red_low, yellow_low, target_min, target_max, yellow_high, red_high = (
+        f"{angle - offset:.1f}" if offset else str(angle) for angle in reference
+    )
+    degree = "&deg;"
+    target = (
+        f"{target_min}{degree}"
+        if target_min == target_max
+        else f"{target_min}{degree}&ndash;{target_max}{degree}"
+    )
+    return (
+        f'<b style="color:{ROM_GREEN}">ROM esperado: {target}</b> (verde continuo)'
+        f'<br>Limites discontinuos: <span style="color:{ROM_YELLOW}">'
+        f'amarillo {yellow_low}{degree} / {yellow_high}{degree}</span>; '
+        f'<span style="color:{ROM_RED}">rojo {red_low}{degree} / {red_high}{degree}</span>'
+    )
+
+
+def select_results_directory(parent: QWidget, output_edit: QLineEdit) -> None:
+    selected_path = QFileDialog.getExistingDirectory(
+        parent,
+        "Seleccionar carpeta de resultados",
+        output_edit.text(),
+    )
+    if selected_path:
+        output_edit.setText(selected_path)
 
 
 class ProcessWorker(QObject):
@@ -55,6 +134,7 @@ class ProcessWorker(QObject):
     failed = Signal(str)
     frame_ready = Signal(object)
     measurement_ready = Signal(int, float)
+    filtered_ready = Signal(object)
 
     def __init__(
         self,
@@ -62,16 +142,24 @@ class ProcessWorker(QObject):
         output_dir: Path,
         show_preview: bool,
         exercise_name: str,
+        export_files: bool = False,
     ) -> None:
         super().__init__()
         self.input_path = input_path
         self.output_dir = output_dir
         self.show_preview = show_preview
         self.exercise_name = exercise_name
+        self.export_files = export_files
 
     @Slot()
     def run(self) -> None:
         try:
+            measurements: list[tuple[int, float]] = []
+
+            def receive_measurement(frame: int, angle: float) -> None:
+                self.measurement_ready.emit(frame, angle)
+                measurements.append((frame, angle))
+
             frame_callback = self.frame_ready.emit if self.show_preview else None
             process_video(
                 self.input_path,
@@ -79,32 +167,113 @@ class ProcessWorker(QObject):
                 display=False,
                 frame_callback=frame_callback,
                 exercise_name=self.exercise_name,
-                measurement_callback=self.measurement_ready.emit,
+                measurement_callback=receive_measurement,
+                export_files=self.export_files,
             )
-        except (OSError, RuntimeError, ValueError) as error:
+            filtered, fps = filter_video_measurements(self.input_path, measurements)
+            if self.export_files:
+                timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                path = self.output_dir / (
+                    f"{self.input_path.stem}_kalman_angles_{timestamp}.csv"
+                )
+                with path.open("w", newline="", encoding="utf-8") as destination:
+                    writer = csv.writer(destination)
+                    writer.writerow(
+                        ["Frame", "Measured Angle", "Filtered Angle",
+                         "FPS", "Acceleration Variance", "Measurement Variance"]
+                    )
+                    for original, result in zip(measurements, filtered, strict=True):
+                        writer.writerow(
+                            [original[0], original[1], result[1], fps, 100, 4]
+                        )
+            self.filtered_ready.emit(filtered)
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
             self.failed.emit(str(error))
         else:
             self.finished.emit()
 
 
-class MainWindow(QMainWindow):
-    def __init__(self) -> None:
+def filter_video_measurements(
+    input_path: Path, measurements: list[tuple[int, float]]
+) -> tuple[list[tuple[int, float]], float]:
+    from angle_kalman import filter_angles
+
+    capture = cv2.VideoCapture(str(input_path))
+    try:
+        if not capture.isOpened():
+            raise RuntimeError("No se pudo leer la frecuencia del video")
+        fps = capture.get(cv2.CAP_PROP_FPS)
+    finally:
+        capture.release()
+    filtered = filter_angles(measurements, fps)
+    if not filtered:
+        raise ValueError("El video se proceso, pero no hay angulos validos para filtrar.")
+    return filtered, fps
+
+
+class ReportWorker(QObject):
+    finished = Signal(str)
+    failed = Signal(str)
+    progress = Signal(str)
+
+    def __init__(
+        self, exercises: list[tuple[str, Path]], output_dir: Path
+    ) -> None:
         super().__init__()
+        self.exercises = exercises
+        self.output_dir = output_dir
+
+    @Slot()
+    def run(self) -> None:
+        current = "Excel"
+        try:
+            results: list[ExerciseResult] = []
+            for index, (name, video) in enumerate(self.exercises, start=1):
+                current = name
+                self.progress.emit(f"Procesando {index}/{len(self.exercises)}: {name}")
+                measurements: list[tuple[int, float]] = []
+                process_video(
+                    video, self.output_dir, exercise_name=name,
+                    measurement_callback=lambda frame, angle: measurements.append((frame, angle)),
+                    export_files=False,
+                )
+                filtered, fps = filter_video_measurements(video, measurements)
+                results.append(ExerciseResult(
+                    get_exercise_config(name), video, measurements, filtered, fps
+                ))
+            current = "Excel"
+            self.progress.emit("Guardando el Excel...")
+            timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
+            path = self.output_dir / f"resumen_ejercicios_{timestamp}.xlsx"
+            export_exercise_report(results, path)
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            self.failed.emit(f"{current}: {error}")
+        else:
+            self.finished.emit(str(path))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent, Qt.WindowType.Window)
         self._thread: QThread | None = None
         self._worker: ProcessWorker | None = None
         self._current_pixmap: QPixmap | None = None
         self._preview_source_size: tuple[int, int] | None = None
         self._compact_layout: bool | None = None
         self._selected_exercise = ""
+        self._rom_reference: RomReference | None = None
+        self._rom_from_initial = False
         self._minimum_angle: float | None = None
         self._maximum_angle: float | None = None
         self._initial_angle: float | None = None
+        self._initial_angle_frames = INITIAL_ANGLE_FRAMES
+        self._initial_measurements: list[tuple[int, float]] = []
         self._minimum_angle_delta: float | None = None
         self._maximum_angle_delta: float | None = None
-        self.setWindowTitle("Analisis de pose humana")
+        self.setWindowTitle("Analisis individual de pose")
         self.setMinimumSize(560, 520)
         self._build_interface()
-        self._apply_style()
+        apply_window_style(self)
         self.resize(1000, 800)
 
     def _build_interface(self) -> None:
@@ -176,15 +345,23 @@ class MainWindow(QMainWindow):
         )
         self._update_exercise_selector_color(self.exercise_combo.currentIndex())
 
+        self.export_files_checkbox = QCheckBox("Generar archivos CSV y video anotado")
+        self.export_files_checkbox.setChecked(False)
+        self.output_label = QLabel("Carpeta para CSV y video")
+        self.output_button = output_button
+
         form.addWidget(QLabel("Ejercicio"), 0, 0, 1, 2)
         form.addWidget(self.exercise_combo, 1, 0, 1, 2)
         form.addWidget(QLabel("Video de entrada"), 2, 0, 1, 2)
         form.addWidget(self.input_edit, 3, 0)
         form.addWidget(input_button, 3, 1)
-        form.addWidget(QLabel("Carpeta de resultados"), 4, 0, 1, 2)
-        form.addWidget(self.output_edit, 5, 0)
-        form.addWidget(output_button, 5, 1)
+        form.addWidget(self.export_files_checkbox, 4, 0, 1, 2)
+        form.addWidget(self.output_label, 5, 0, 1, 2)
+        form.addWidget(self.output_edit, 6, 0)
+        form.addWidget(output_button, 6, 1)
         form.setColumnStretch(0, 1)
+        self.export_files_checkbox.toggled.connect(self._update_export_controls)
+        self._update_export_controls(self.export_files_checkbox.isChecked())
 
         self.display_checkbox = QCheckBox("Mostrar video en la interfaz")
         self.display_checkbox.setChecked(True)
@@ -224,6 +401,12 @@ class MainWindow(QMainWindow):
         self.angle_chart.addAxis(self.angle_axis, Qt.AlignmentFlag.AlignLeft)
         self.angle_series.attachAxis(self.frame_axis)
         self.angle_series.attachAxis(self.angle_axis)
+        self.angle_rom_lines = add_rom_lines(
+            self.angle_chart, self.frame_axis, self.angle_axis
+        )
+        self.angle_rom_label = QLabel()
+        self.angle_rom_label.setWordWrap(True)
+        self.angle_rom_label.setVisible(False)
 
         self.angle_chart_view = QChartView(self.angle_chart)
         self.angle_chart_view.setObjectName("angleChart")
@@ -236,7 +419,7 @@ class MainWindow(QMainWindow):
         self.angle_chart_view.setVisible(False)
 
         self.angle_delta_series = QLineSeries()
-        self.angle_delta_series.setName("Cambio angular")
+        self.angle_delta_series.setName("Original (sin filtro)")
         angle_delta_pen = self.angle_delta_series.pen()
         angle_delta_pen.setColor(QColor("#245c8a"))
         angle_delta_pen.setWidthF(2.5)
@@ -266,6 +449,26 @@ class MainWindow(QMainWindow):
         )
         self.angle_delta_series.attachAxis(self.angle_delta_frame_axis)
         self.angle_delta_series.attachAxis(self.angle_delta_axis)
+        self.angle_delta_rom_lines = add_rom_lines(
+            self.angle_delta_chart, self.angle_delta_frame_axis, self.angle_delta_axis
+        )
+        self.kalman_filtered_series = QLineSeries()
+        self.kalman_filtered_series.setName("Kalman")
+        filtered_pen = self.kalman_filtered_series.pen()
+        filtered_pen.setColor(QColor("#D9468D"))
+        filtered_pen.setStyle(Qt.PenStyle.DashLine)
+        filtered_pen.setWidthF(2.5)
+        self.kalman_filtered_series.setPen(filtered_pen)
+        self.kalman_filtered_series.setPointsVisible(True)
+        self.kalman_filtered_series.setMarkerSize(3)
+        self.angle_delta_chart.addSeries(self.kalman_filtered_series)
+        self.kalman_filtered_series.attachAxis(self.angle_delta_frame_axis)
+        self.kalman_filtered_series.attachAxis(self.angle_delta_axis)
+        self.kalman_filtered_series.hide()
+
+        self.angle_delta_rom_label = QLabel()
+        self.angle_delta_rom_label.setWordWrap(True)
+        self.angle_delta_rom_label.setVisible(False)
 
         self.angle_delta_chart_view = QChartView(self.angle_delta_chart)
         self.angle_delta_chart_view.setObjectName("angleChart")
@@ -312,7 +515,9 @@ class MainWindow(QMainWindow):
             0,
             Qt.AlignmentFlag.AlignHCenter,
         )
+        self.content_layout.addWidget(self.angle_rom_label)
         self.content_layout.addWidget(self.angle_chart_view, 1)
+        self.content_layout.addWidget(self.angle_delta_rom_label)
         self.content_layout.addWidget(self.angle_delta_chart_view, 1)
         self.content_layout.addWidget(self.progress)
         self.content_layout.addWidget(self.status_label)
@@ -382,7 +587,7 @@ class MainWindow(QMainWindow):
             self,
             "Seleccionar video",
             self.input_edit.text(),
-            "Videos (*.mp4 *.avi *.mov *.mkv);;Todos los archivos (*)",
+            VIDEO_FILE_FILTER,
         )
         if selected_path:
             self.input_edit.setText(selected_path)
@@ -390,23 +595,23 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _select_output(self) -> None:
-        selected_path = QFileDialog.getExistingDirectory(
-            self,
-            "Seleccionar carpeta de resultados",
-            self.output_edit.text(),
-        )
-        if selected_path:
-            self.output_edit.setText(selected_path)
+        select_results_directory(self, self.output_edit)
 
     @Slot()
     def _start_processing(self) -> None:
         input_path = Path(self.input_edit.text().strip()).expanduser()
-        output_dir = Path(self.output_edit.text().strip()).expanduser()
+        output_text = self.output_edit.text().strip()
+        export_files = self.export_files_checkbox.isChecked()
+        output_dir = (
+            Path(output_text).expanduser()
+            if output_text
+            else DEFAULT_RESULTS_DIR
+        )
 
         if not input_path.is_file():
             QMessageBox.warning(self, "Video no encontrado", "Selecciona un video valido.")
             return
-        if not self.output_edit.text().strip():
+        if export_files and not output_text:
             QMessageBox.warning(
                 self, "Carpeta no valida", "Selecciona una carpeta de resultados."
             )
@@ -432,6 +637,9 @@ class MainWindow(QMainWindow):
         self._set_preview_source_size(input_path)
         self._set_processing_state(True)
         self._selected_exercise = exercise_configuration.name
+        self._rom_reference = exercise_configuration.rom_reference
+        self._rom_from_initial = exercise_configuration.rom_from_initial
+        self._initial_angle_frames = exercise_configuration.initial_angle_frames
         self.status_label.setText(
             f"Procesando {input_path.name}: {self._selected_exercise}..."
         )
@@ -445,7 +653,11 @@ class MainWindow(QMainWindow):
         self._maximum_angle = None
         self.angle_delta_series.clear()
         self.angle_delta_frame_axis.setRange(0, 1)
-        self.angle_delta_axis.setRange(-10, 10)
+        self.angle_delta_axis.setRange(0 if self._rom_from_initial else -10, 10)
+        self.angle_delta_axis.setTitleText(
+            "Recorrido (grados)" if self._rom_from_initial else "Diferencia (grados)"
+        )
+        self.angle_delta_axis.setLabelFormat("%.1f" if self._rom_from_initial else "%+.1f")
         self._initial_angle = None
         self._minimum_angle_delta = None
         self._maximum_angle_delta = None
@@ -453,8 +665,15 @@ class MainWindow(QMainWindow):
         self.angle_delta_chart.setTitle(
             f"{self._selected_exercise}: cambio angular desde el inicio"
         )
+        for line in (*self.angle_rom_lines, *self.angle_delta_rom_lines):
+            line.clear()
+        self.angle_rom_label.setVisible(False)
+        self.angle_delta_rom_label.setVisible(False)
         self.angle_chart_view.setVisible(False)
         self.angle_delta_chart_view.setVisible(False)
+        self.angle_delta_chart.legend().hide()
+        self.kalman_filtered_series.hide()
+        self.kalman_filtered_series.clear()
 
         self._thread = QThread(self)
         self._worker = ProcessWorker(
@@ -462,6 +681,7 @@ class MainWindow(QMainWindow):
             output_dir,
             self.display_checkbox.isChecked(),
             self._selected_exercise,
+            export_files,
         )
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
@@ -469,6 +689,7 @@ class MainWindow(QMainWindow):
         self._worker.failed.connect(self._processing_failed)
         self._worker.frame_ready.connect(self._update_preview)
         self._worker.measurement_ready.connect(self._update_angle_chart)
+        self._worker.filtered_ready.connect(self._apply_filtered_angles)
         self._worker.finished.connect(self._thread.quit)
         self._worker.failed.connect(self._thread.quit)
         self._thread.finished.connect(self._worker.deleteLater)
@@ -479,12 +700,47 @@ class MainWindow(QMainWindow):
     def _processing_succeeded(self) -> None:
         self._set_processing_state(False)
         self.status_label.setText("Procesamiento completado. Los archivos estan listos.")
+        generated = (
+            "Se generaron los CSV, el video anotado y el archivo Excel."
+            if self.export_files_checkbox.isChecked()
+            else "No se generaron archivos."
+        )
         QMessageBox.information(
             self,
             "Proceso completado",
             f"Ejercicio: {self._selected_exercise}\n\n"
-            "Se generaron el CSV, el video anotado y el archivo Excel.",
+            f"{generated}"
+            "\nSe superpuso la curva Kalman en la segunda grafica.",
         )
+
+    @Slot(bool)
+    def _update_export_controls(self, enabled: bool) -> None:
+        self.output_label.setVisible(enabled)
+        self.output_edit.setVisible(enabled)
+        self.output_button.setVisible(enabled)
+
+    @Slot(object)
+    def _apply_filtered_angles(self, filtered: list[tuple[int, float]]) -> None:
+        initial_angle = self._initial_angle
+        minimum = self._minimum_angle_delta
+        maximum = self._maximum_angle_delta
+        assert initial_angle is not None and minimum is not None and maximum is not None
+        points = [
+            QPointF(
+                frame, angle_change(angle, initial_angle, absolute=self._rom_from_initial)
+            )
+            for frame, angle in filtered
+        ]
+        self.kalman_filtered_series.replace(points)
+        self._minimum_angle_delta = min(minimum, min(point.y() for point in points))
+        self._maximum_angle_delta = max(maximum, max(point.y() for point in points))
+        self._update_angle_delta_axis_range()
+        self.kalman_filtered_series.show()
+        legend = self.angle_delta_chart.legend()
+        legend.show()
+        for line in self.angle_delta_rom_lines:
+            for marker in legend.markers(line):
+                marker.setVisible(False)
 
     @Slot(str)
     def _processing_failed(self, message: str) -> None:
@@ -502,6 +758,8 @@ class MainWindow(QMainWindow):
     def _set_processing_state(self, processing: bool) -> None:
         self.input_edit.setEnabled(not processing)
         self.output_edit.setEnabled(not processing)
+        self.output_button.setEnabled(not processing)
+        self.export_files_checkbox.setEnabled(not processing)
         self.exercise_combo.setEnabled(not processing)
         self.display_checkbox.setEnabled(not processing)
         self.process_button.setEnabled(not processing)
@@ -576,8 +834,9 @@ class MainWindow(QMainWindow):
 
     @Slot(int, float)
     def _update_angle_chart(self, frame: int, angle: float) -> None:
+        last_frame = max(1, frame)
         self.angle_series.append(frame, angle)
-        self.frame_axis.setRange(0, max(1, frame))
+        self.frame_axis.setRange(0, last_frame)
         self._minimum_angle = (
             angle if self._minimum_angle is None else min(self._minimum_angle, angle)
         )
@@ -586,13 +845,53 @@ class MainWindow(QMainWindow):
         )
         self._update_angle_axis_range()
         if self._initial_angle is None:
-            self._initial_angle = angle
-            self.angle_delta_chart.setTitle(
-                f"{self._selected_exercise}: cambio desde {angle:.1f} grados"
+            self._initial_measurements = []
+        baseline_changed = False
+        if frame <= self._initial_angle_frames or self._initial_angle is None:
+            self._initial_measurements.append((frame, angle))
+            baseline = initial_reference_angle(
+                self._initial_measurements,
+                self._initial_angle_frames,
             )
-        angle_delta = angle - self._initial_angle
+            baseline_changed = baseline != self._initial_angle
+            self._initial_angle = baseline
+        initial_angle = self._initial_angle
+        assert initial_angle is not None
+        rom_offset = 0.0 if self._rom_from_initial else initial_angle
+        reference = self._rom_reference
+        if baseline_changed:
+            quantity = "recorrido" if self._rom_from_initial else "cambio"
+            self.angle_delta_chart.setTitle(
+                f"{self._selected_exercise}: {quantity} desde {initial_angle:.1f} grados"
+            )
+            if reference is not None:
+                self.angle_delta_rom_label.setText(rom_reference_text(reference, rom_offset))
+                self.angle_delta_rom_label.show()
+        angle_delta = angle_change(angle, initial_angle, absolute=self._rom_from_initial)
+        if baseline_changed and len(self._initial_measurements) > 1:
+            # The warm-up baseline moved: recompute the few points already plotted.
+            self.angle_delta_series.clear()
+            self._minimum_angle_delta = None
+            self._maximum_angle_delta = None
+            for warmup_frame, warmup_angle in self._initial_measurements[:-1]:
+                warmup_delta = angle_change(
+                    warmup_angle, initial_angle, absolute=self._rom_from_initial
+                )
+                self.angle_delta_series.append(warmup_frame, warmup_delta)
+                self._minimum_angle_delta = (
+                    warmup_delta
+                    if self._minimum_angle_delta is None
+                    else min(self._minimum_angle_delta, warmup_delta)
+                )
+                self._maximum_angle_delta = (
+                    warmup_delta
+                    if self._maximum_angle_delta is None
+                    else max(self._maximum_angle_delta, warmup_delta)
+                )
         self.angle_delta_series.append(frame, angle_delta)
-        self.angle_delta_frame_axis.setRange(0, max(1, frame))
+        self.angle_delta_frame_axis.setRange(0, last_frame)
+        if reference is not None:
+            update_rom_lines(self.angle_delta_rom_lines, reference, last_frame, rom_offset)
         self._minimum_angle_delta = (
             angle_delta
             if self._minimum_angle_delta is None
@@ -614,6 +913,12 @@ class MainWindow(QMainWindow):
 
         angle_span = self._maximum_angle - self._minimum_angle
         padding = max(2.0, angle_span * 0.1)
+        if self._rom_from_initial:
+            self.angle_axis.setRange(
+                min(0.0, self._minimum_angle - padding),
+                max(0.0, self._maximum_angle + padding),
+            )
+            return
         lower_bound = max(0.0, self._minimum_angle - padding)
         upper_bound = min(180.0, self._maximum_angle + padding)
         minimum_visible_span = 20.0
@@ -636,6 +941,12 @@ class MainWindow(QMainWindow):
 
         data_lower = min(0.0, self._minimum_angle_delta)
         data_upper = max(0.0, self._maximum_angle_delta)
+        reference = self._rom_reference
+        initial_angle = self._initial_angle
+        if reference is not None and initial_angle is not None:
+            offset = 0.0 if self._rom_from_initial else initial_angle
+            data_lower = min(data_lower, reference.red_low - offset)
+            data_upper = max(data_upper, reference.red_high - offset)
         data_span = data_upper - data_lower
         if data_span < 20.0:
             center = (data_lower + data_upper) / 2
@@ -645,7 +956,9 @@ class MainWindow(QMainWindow):
             padding = max(2.0, data_span * 0.1)
             lower_bound = data_lower - padding
             upper_bound = data_upper + padding
-        self.angle_delta_axis.setRange(lower_bound, upper_bound)
+        self.angle_delta_axis.setRange(
+            0.0 if self._rom_from_initial else lower_bound, upper_bound
+        )
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -729,101 +1042,354 @@ class MainWindow(QMainWindow):
             return
         event.accept()
 
-    def _apply_style(self) -> None:
-        self.setStyleSheet(
-            """
-            QMainWindow { background: #f4f6f3; }
-            QScrollArea#contentScroll { border: 0; background: #f4f6f3; }
-            QScrollBar:vertical {
-                background: #dce2de;
-                width: 14px;
-                margin: 2px;
-            }
-            QScrollBar::handle:vertical {
-                background: #26734d;
-                border-radius: 5px;
-                min-height: 36px;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0;
-            }
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-                background: transparent;
-            }
-            QWidget#content { background: #f4f6f3; }
-            QWidget { color: #202722; font-family: "Aptos"; font-size: 14px; }
-            QLabel#title { font-size: 28px; font-weight: 700; color: #173b2c; }
-            QLabel#subtitle { color: #58655d; font-size: 15px; }
-            QLabel#status { color: #425149; }
-            QLabel#preview {
-                background: #141915;
-                border: 1px solid #354239;
-                border-radius: 6px;
-                color: #aeb9b1;
-            }
-            QChartView#angleChart {
-                background: #ffffff;
-                border: 1px solid #b9c3bc;
-                border-radius: 6px;
-            }
-            QLineEdit {
-                background: #ffffff;
-                border: 1px solid #b9c3bc;
-                border-radius: 6px;
-                padding: 8px 10px;
-                selection-background-color: #26734d;
-            }
-            QComboBox {
-                background: #ffffff;
-                border: 1px solid #b9c3bc;
-                border-radius: 6px;
-                padding: 8px 10px;
-            }
-            QComboBox:focus { border: 2px solid #26734d; padding: 7px 9px; }
-            QComboBox:disabled { color: #87928a; background: #e3e7e4; }
-            QLineEdit:focus { border: 2px solid #26734d; padding: 7px 9px; }
-            QToolButton, QPushButton {
-                background: #ffffff;
-                border: 1px solid #aeb9b1;
-                border-radius: 6px;
-                padding: 8px 14px;
-            }
-            QToolButton:hover, QPushButton:hover { background: #e7ece8; }
-            QPushButton#primaryButton {
-                background: #26734d;
-                border-color: #26734d;
-                color: #ffffff;
-                font-weight: 600;
-                padding: 9px 18px;
-            }
-            QPushButton#primaryButton:hover { background: #1f6040; }
-            QPushButton#scrollIndicator {
-                background: #e7ece8;
-                border: 0;
-                border-top: 1px solid #aeb9b1;
-                border-radius: 0;
-                color: #173b2c;
-                font-weight: 600;
-                padding: 7px 12px;
-            }
-            QPushButton#scrollIndicator:hover { background: #dce5df; }
-            QPushButton:disabled { color: #87928a; background: #e3e7e4; }
-            QProgressBar {
-                background: #dce2de;
-                border: 0;
-                border-radius: 4px;
-                min-height: 8px;
-                max-height: 8px;
-            }
-            QProgressBar::chunk { background: #d9882b; border-radius: 4px; }
-            """
+
+class ExerciseListWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self._individual_window: MainWindow | None = None
+        self._report_thread: QThread | None = None
+        self._report_worker: ReportWorker | None = None
+        self.exercise_rows: dict[str, tuple[QCheckBox, QLineEdit]] = {}
+        self.setWindowTitle("Analisis de pose humana - Ejercicios")
+        self.setMinimumSize(680, 480)
+        self._build_interface()
+        apply_window_style(self)
+        self.resize(1000, 760)
+
+    def _build_interface(self) -> None:
+        content = QWidget()
+        content.setObjectName("content")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(16)
+        self.setCentralWidget(content)
+
+        title = QLabel("Ejercicios de analisis ROM")
+        title.setObjectName("title")
+        title.setWordWrap(True)
+        subtitle = QLabel(
+            "Marca los ejercicios que quieras incluir y asigna un video a cada uno."
         )
+        subtitle.setObjectName("subtitle")
+        subtitle.setWordWrap(True)
+        self.individual_button = QPushButton("Abrir analisis individual")
+        self.individual_button.clicked.connect(self._open_individual)
+
+        header = QGridLayout()
+        header.addWidget(title, 0, 0)
+        header.addWidget(self.individual_button, 0, 1)
+        header.addWidget(subtitle, 1, 0, 1, 2)
+        header.setColumnStretch(0, 1)
+        layout.addLayout(header)
+
+        exercises = QWidget()
+        self.exercises_widget = exercises
+        exercises.setObjectName("content")
+        rows = QGridLayout(exercises)
+        rows.setContentsMargins(0, 0, 12, 0)
+        rows.setHorizontalSpacing(12)
+        rows.setVerticalSpacing(8)
+        rows.setColumnStretch(1, 1)
+        rows.setColumnStretch(2, 1)
+        rows.addWidget(QLabel("Incluir"), 0, 0)
+        rows.addWidget(QLabel("Ejercicio"), 0, 1)
+        video_header = QLabel("Video asociado")
+        video_header.setWordWrap(True)
+        rows.addWidget(video_header, 0, 2)
+        for row, (configuration, color) in enumerate(
+            zip(EXERCISE_CONFIGS, EXERCISE_OPTION_COLORS, strict=True), start=1
+        ):
+            name = configuration.name
+            include = QCheckBox()
+            include.setAccessibleName(f"Incluir {name}")
+
+            exercise = QLabel(name)
+            exercise.setWordWrap(True)
+            exercise.setStyleSheet(
+                f"background: {color}; border-radius: 6px; padding: 8px;"
+            )
+
+            video = QLineEdit()
+            video.setAccessibleName(f"Video asociado a {name}")
+            video.setReadOnly(True)
+            video.setPlaceholderText("Sin video asignado")
+            self.exercise_rows[name] = (include, video)
+
+            browse = QPushButton("Cargar")
+            browse.setAccessibleName(f"Seleccionar video para {name}")
+            browse.clicked.connect(
+                lambda _checked=False, exercise_name=name: self._select_video(exercise_name)
+            )
+
+            rows.addWidget(include, row, 0, Qt.AlignmentFlag.AlignHCenter)
+            rows.addWidget(exercise, row, 1)
+            rows.addWidget(video, row, 2)
+            rows.addWidget(browse, row, 3)
+
+        scroll_area = QScrollArea()
+        scroll_area.setObjectName("contentScroll")
+        scroll_area.setWidgetResizable(True)
+        scroll_area.setWidget(exercises)
+        layout.addWidget(scroll_area, 1)
+
+        self.status_label = QLabel("Listo para generar el Excel")
+        self.status_label.setObjectName("status")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        self.output_edit = QLineEdit(str(DEFAULT_RESULTS_DIR))
+        self.output_edit.setPlaceholderText("Selecciona la carpeta de resultados")
+        output_label = QLabel("Carpeta de resultados")
+        output_label.setBuddy(self.output_edit)
+        self.output_button = QPushButton("Examinar...")
+        self.output_button.setIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon)
+        )
+        self.output_button.clicked.connect(self._select_output)
+
+        output = QGridLayout()
+        output.setHorizontalSpacing(12)
+        output.setColumnStretch(0, 1)
+        output.addWidget(output_label, 0, 0, 1, 2)
+        output.addWidget(self.output_edit, 1, 0)
+        output.addWidget(self.output_button, 1, 1)
+        layout.addLayout(output)
+
+        self.generate_button = QPushButton("Generar archivo")
+        self.generate_button.setObjectName("primaryButton")
+        self.generate_button.setToolTip(
+            "Procesar los ejercicios seleccionados y guardar un Excel"
+        )
+        self.generate_button.clicked.connect(self._check_generation_inputs)
+        layout.addWidget(self.generate_button, alignment=Qt.AlignmentFlag.AlignRight)
+
+    @Slot()
+    def _check_generation_inputs(self) -> None:
+        if self._report_thread is not None:
+            return
+        messages: list[str] = []
+        output_path = self.output_edit.text().strip()
+        if not output_path:
+            messages.append("Selecciona una carpeta de resultados.")
+        else:
+            try:
+                is_directory = Path(output_path).expanduser().is_dir()
+            except (OSError, RuntimeError) as error:
+                messages.append(f"No se pudo comprobar la carpeta de resultados: {error}")
+            else:
+                if not is_directory:
+                    messages.append("La ruta de resultados no existe o no es una carpeta.")
+
+        missing_videos = [
+            name
+            for name, (include, video) in self.exercise_rows.items()
+            if include.isChecked() and not video.text().strip()
+        ]
+        if missing_videos:
+            exercises = "\n".join(f"- {name}" for name in missing_videos)
+            messages.append(
+                f"Carga un video para estos ejercicios seleccionados:\n\n{exercises}"
+            )
+        selected: list[tuple[str, Path]] = []
+        try:
+            selected = [
+                (name, Path(video.text().strip()).expanduser().resolve())
+                for name, (include, video) in self.exercise_rows.items()
+                if include.isChecked() and video.text().strip()
+            ]
+        except (OSError, RuntimeError, ValueError) as error:
+            messages.append(f"No se pudieron comprobar las rutas de video: {error}")
+        if not any(include.isChecked() for include, _ in self.exercise_rows.values()):
+            messages.append("Selecciona al menos un ejercicio.")
+        if messages:
+            QMessageBox.warning(
+                self,
+                "Datos faltantes",
+                "\n\n".join(messages),
+            )
+            return
+        self._start_report(selected, Path(output_path).expanduser().resolve())
+
+    def _start_report(self, exercises: list[tuple[str, Path]], output_dir: Path) -> None:
+        self._set_report_running(True)
+        self.status_label.setText("Preparando el analisis...")
+        self._report_thread = QThread(self)
+        self._report_worker = ReportWorker(exercises, output_dir)
+        self._report_worker.moveToThread(self._report_thread)
+        self._report_thread.started.connect(self._report_worker.run)
+        self._report_worker.progress.connect(self.status_label.setText)
+        self._report_worker.finished.connect(self._report_succeeded)
+        self._report_worker.failed.connect(self._report_failed)
+        self._report_worker.finished.connect(self._report_thread.quit)
+        self._report_worker.failed.connect(self._report_thread.quit)
+        self._report_thread.finished.connect(self._report_worker.deleteLater)
+        self._report_thread.finished.connect(self._report_thread_finished)
+        self._report_thread.start()
+
+    def _set_report_running(self, running: bool) -> None:
+        for widget in (
+            self.exercises_widget, self.output_edit, self.output_button,
+            self.generate_button, self.individual_button,
+        ):
+            widget.setEnabled(not running)
+
+    @Slot(str)
+    def _report_succeeded(self, path: str) -> None:
+        self.status_label.setText(f"Excel generado: {path}")
+        QMessageBox.information(self, "Excel generado", f"Se guardo el archivo:\n{path}")
+
+    @Slot(str)
+    def _report_failed(self, message: str) -> None:
+        self.status_label.setText("No se pudo generar el Excel.")
+        QMessageBox.critical(self, "Error al generar el Excel", message)
+
+    @Slot()
+    def _report_thread_finished(self) -> None:
+        if self._report_thread is not None:
+            self._report_thread.deleteLater()
+        self._report_thread = None
+        self._report_worker = None
+        self._set_report_running(False)
+
+    @Slot()
+    def _select_output(self) -> None:
+        select_results_directory(self, self.output_edit)
+
+    def _select_video(self, exercise_name: str) -> None:
+        _, video = self.exercise_rows[exercise_name]
+        selected_path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Seleccionar video: {exercise_name}",
+            video.text() or str(DEFAULT_VIDEO.parent),
+            VIDEO_FILE_FILTER,
+        )
+        if selected_path:
+            video.setText(selected_path)
+            video.setToolTip(selected_path)
+
+    @Slot()
+    def _open_individual(self) -> None:
+        if self._individual_window is None:
+            self._individual_window = MainWindow(self)
+        window = self._individual_window
+        if window.isMinimized():
+            window.showNormal()
+        else:
+            window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._report_thread is not None:
+            QMessageBox.information(
+                self, "Procesamiento en curso",
+                "Espera a que termine la generacion del Excel antes de cerrar.",
+            )
+            event.ignore()
+            return
+        if self._individual_window is not None and not self._individual_window.close():
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+
+def apply_window_style(window: QMainWindow) -> None:
+    window.setStyleSheet(
+        """
+        QMainWindow { background: #f4f6f3; }
+        QScrollArea#contentScroll { border: 0; background: #f4f6f3; }
+        QScrollBar:vertical {
+            background: #dce2de;
+            width: 14px;
+            margin: 2px;
+        }
+        QScrollBar::handle:vertical {
+            background: #26734d;
+            border-radius: 5px;
+            min-height: 36px;
+        }
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+            height: 0;
+        }
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+            background: transparent;
+        }
+        QWidget#content { background: #f4f6f3; }
+        QWidget { color: #202722; font-family: "Aptos"; font-size: 14px; }
+        QMessageBox { background-color: #ffffff; }
+        QMessageBox QLabel, QMessageBox QPushButton { color: #000000; }
+        QLabel#title { font-size: 28px; font-weight: 700; color: #173b2c; }
+        QLabel#subtitle { color: #58655d; font-size: 15px; }
+        QLabel#status { color: #425149; }
+        QLabel#preview {
+            background: #141915;
+            border: 1px solid #354239;
+            border-radius: 6px;
+            color: #aeb9b1;
+        }
+        QChartView#angleChart {
+            background: #ffffff;
+            border: 1px solid #b9c3bc;
+            border-radius: 6px;
+        }
+        QLineEdit {
+            background: #ffffff;
+            border: 1px solid #b9c3bc;
+            border-radius: 6px;
+            padding: 8px 10px;
+            selection-background-color: #26734d;
+        }
+        QComboBox {
+            background: #ffffff;
+            border: 1px solid #b9c3bc;
+            border-radius: 6px;
+            padding: 8px 10px;
+        }
+        QComboBox:focus { border: 2px solid #26734d; padding: 7px 9px; }
+        QComboBox:disabled { color: #87928a; background: #e3e7e4; }
+        QLineEdit:focus { border: 2px solid #26734d; padding: 7px 9px; }
+        QToolButton, QPushButton {
+            background: #ffffff;
+            border: 1px solid #aeb9b1;
+            border-radius: 6px;
+            padding: 8px 14px;
+        }
+        QToolButton:hover, QPushButton:hover { background: #e7ece8; }
+        QPushButton#primaryButton {
+            background: #26734d;
+            border-color: #26734d;
+            color: #ffffff;
+            font-weight: 600;
+            padding: 9px 18px;
+        }
+        QPushButton#primaryButton:hover { background: #1f6040; }
+        QPushButton#scrollIndicator {
+            background: #e7ece8;
+            border: 0;
+            border-top: 1px solid #aeb9b1;
+            border-radius: 0;
+            color: #173b2c;
+            font-weight: 600;
+            padding: 7px 12px;
+        }
+        QPushButton#scrollIndicator:hover { background: #dce5df; }
+        QPushButton:disabled { color: #87928a; background: #e3e7e4; }
+        QProgressBar {
+            background: #dce2de;
+            border: 0;
+            border-radius: 4px;
+            min-height: 8px;
+            max-height: 8px;
+        }
+        QProgressBar::chunk { background: #d9882b; border-radius: 4px; }
+        """
+    )
 
 
 def main() -> None:
     application = QApplication(sys.argv)
     application.setApplicationName("Analisis de pose humana")
-    window = MainWindow()
+    window = ExerciseListWindow()
     window.show()
     raise SystemExit(application.exec())
 
