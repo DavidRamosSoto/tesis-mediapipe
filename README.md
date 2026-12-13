@@ -123,8 +123,6 @@ Los tres nombres incluyen la fecha y hora de la ejecucion.
 
 - `Tesis.py`: aplicacion local principal.
 - `Tesis_gui.py`: interfaz grafica de escritorio creada con PySide6.
-- `chapters/chapter02.tex`: capitulo modular de metodologia para incluir desde
-  el documento principal de Overleaf con `\include{chapters/chapter02}`.
 - `requirements.txt`: dependencias Python necesarias para ejecutar el proyecto.
 - `Videos Analisis Rom/`: videos locales de referencia; no se versionan.
 - `results/`: salidas generadas; no se versionan.
@@ -132,12 +130,4 @@ Los tres nombres incluyen la fecha y hora de la ejecucion.
 No se versionan `Dataset Raw/`, `Videos Analisis Rom/`, `results/`, entornos
 virtuales, caches, archivos del agente ni el Excel usado como referencia. Puedes
 seleccionar otro video desde la interfaz o indicarlo mediante `--input`.
-
-### Capitulo de metodologia en Overleaf
-
-El preambulo del documento principal debe cargar `amsmath`, `booktabs`,
-`enumitem` y `siunitx`. Dentro de `document`, incluye el capitulo con:
-
-```tex
-\include{chapters/chapter02}
-```
+Tampoco se versionan la redaccion de la tesis ni la presentacion.
