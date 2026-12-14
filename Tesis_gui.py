@@ -42,6 +42,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from angle_kalman import (
+    DEFAULT_ACCELERATION_VARIANCE,
+    DEFAULT_MEASUREMENT_VARIANCE,
+    filter_angles,
+)
 from Tesis import (
     DEFAULT_RESULTS_DIR,
     DEFAULT_VIDEO,
@@ -184,7 +189,8 @@ class ProcessWorker(QObject):
                     )
                     for original, result in zip(measurements, filtered, strict=True):
                         writer.writerow(
-                            [original[0], original[1], result[1], fps, 100, 4]
+                            [original[0], original[1], result[1], fps,
+                             DEFAULT_ACCELERATION_VARIANCE, DEFAULT_MEASUREMENT_VARIANCE]
                         )
             self.filtered_ready.emit(filtered)
         except (ImportError, OSError, RuntimeError, ValueError) as error:
@@ -196,8 +202,6 @@ class ProcessWorker(QObject):
 def filter_video_measurements(
     input_path: Path, measurements: list[tuple[int, float]]
 ) -> tuple[list[tuple[int, float]], float]:
-    from angle_kalman import filter_angles
-
     capture = cv2.VideoCapture(str(input_path))
     try:
         if not capture.isOpened():

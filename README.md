@@ -268,11 +268,16 @@ Si no hay angulos validos, se notifica el error y se conservan las salidas ya ge
 El modulo independiente `angle_kalman.py` usa un modelo de angulo y velocidad
 angular constante; observa solo el angulo. Calcula el tiempo entre muestras
 con sus frames y los FPS del video, sin inventar mediciones en frames faltantes.
-Los valores iniciales experimentales son varianza de aceleracion 100
+Los valores experimentales son varianza de aceleracion 5 000
 grados cuadrados/segundo a la cuarta y varianza de medicion 4 grados cuadrados;
-se registran en el CSV y aun requieren ajuste y validacion. Es un filtro causal,
-aunque se ejecuta despues del video: puede retrasar cambios y alterar extremos.
-No constituye una mejora de precision clinicamente validada.
+se registran en el CSV. Se ajustaron en el video de flexion de hombro derecho
+para equilibrar suavizado y seguimiento de la curva original (retraso de un frame).
+Antes de corregir, el filtro ignora una medicion que salta mas de 25 grados
+respecto a la ultima aceptada (pose mal detectada) y solo predice; si el cambio
+persiste mas de 1 segundo, se acepta. Con `Flexion TRONCO Derecho` en
+`Flexión de cadera 2.mov` esto elimina los picos falsos de unos 60 grados. El filtro sigue siendo
+causal, aunque se ejecuta despues del video: puede retrasar cambios y alterar
+extremos en otras tomas. El ajuste no constituye una validacion clinica.
 
 ### Linea de comandos
 
